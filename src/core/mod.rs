@@ -4,3 +4,4 @@ pub mod dag;
 pub mod engine;
 pub mod monitor;
 pub mod runtime;
+pub mod worker;

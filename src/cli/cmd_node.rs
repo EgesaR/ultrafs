@@ -305,3 +305,56 @@ pub fn handle_chmod(state: &mut FsState, parts: &[&str]) {
         "Permissions updated and state checkpointed.",
     );
 }
+
+pub fn handle_ls(state: &FsState) {
+    let active_name = &state.branch_manager.active_branch;
+
+    print_status(
+        Status::System,
+        &format!("ULTRAFS / INDEX — branch '{}'", active_name),
+    );
+
+    let Some(branch) = state.branch_manager.branches.get(active_name) else {
+        print_status(Status::Error, "Active branch metadata missing.");
+        return;
+    };
+
+    if branch.index.is_empty() {
+        print_tree(true, "(empty branch)");
+        return;
+    }
+
+    let mut entries: Vec<(&String, &[u8; 32])> = branch.index.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (idx, (filename, hash)) in entries.iter().enumerate() {
+        let is_last = idx + 1 == entries.len();
+        match state.nodes.get(*hash) {
+            Some(Node::File {
+                size,
+                blocks,
+                attributes,
+                ..
+            }) => {
+                let kind = if attributes.is_latent_quark {
+                    "lQ"
+                } else {
+                    "RAW"
+                };
+                print_tree(
+                    is_last,
+                    &format!(
+                        "{} [{} | {} B | {} sectors]",
+                        filename,
+                        kind,
+                        size,
+                        blocks.len()
+                    ),
+                );
+            }
+            _ => {
+                print_tree(is_last, &format!("{} [dangling hash]", filename));
+            }
+        }
+    }
+}

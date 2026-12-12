@@ -1,10 +1,10 @@
+use crate::hardware::storage::{AlignedBlock, BLOCK_SIZE};
+use colored::*;
 use std::{
     fs::File,
     io::{Seek, SeekFrom, Write},
 };
-use colored::*;
 use tokio::sync::mpsc::Receiver;
-use crate::hardware::storage::{AlignedBlock, BLOCK_SIZE};
 
 #[derive(Debug)]
 pub enum IoCommand {
@@ -74,6 +74,6 @@ pub fn spawn_io_actor(rx: Receiver<IoCommand>) {
         .create(true)
         .open("virtual_flash.img")
         .expect("Failed to open virtual_flash.img");
-        
+
     start_io_worker(rx, file);
 }

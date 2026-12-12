@@ -409,3 +409,21 @@ pub fn handle_compression_stats(state: &FsState, engine: &UltraFSEngine) {
 
     print_status(Status::Success, "Metrics analysis completed.");
 }
+
+pub fn handle_gc(state: &mut FsState, allocator: &Arc<BlockAllocator>) {
+    print_status(Status::System, "ULTRAFS / GARBAGE COLLECTION");
+    print_tree(
+        false,
+        "Scanning branch indexes and sector reference maps...",
+    );
+
+    let (freed, active) = state.collect_garbage(allocator);
+
+    print_tree(false, &format!("Active referenced sectors: {}", active));
+    print_tree(true, &format!("Reclaimed orphaned sectors: {}", freed));
+
+    print_status(
+        Status::Success,
+        &format!("Garbage collection complete. Freed {} sectors.", freed),
+    );
+}

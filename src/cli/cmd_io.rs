@@ -34,14 +34,6 @@ fn hash_payload(bytes: &[u8]) -> [u8; 32] {
     hash
 }
 
-fn increment_block_ref(state: &mut FsState, block_index: u64) {
-    let count = state.block_refs.get(&block_index).copied().unwrap_or(0);
-
-    state
-        .block_refs
-        .insert(block_index, count.saturating_add(1));
-}
-
 fn default_attributes(entropy_score: f64) -> SysAttributes {
     SysAttributes {
         owner: DEFAULT_OWNER.to_owned(),
@@ -50,6 +42,68 @@ fn default_attributes(entropy_score: f64) -> SysAttributes {
         is_latent_quark: false,
         env_vars: std::collections::HashMap::new(),
     }
+}
+
+/// Registers `new_node` on the active branch, increments `block_refs` for its sectors,
+/// and safely decrements/reclaims sectors from any replaced CoW version on the active
+/// branch without disturbing other branches or deduplicated chunks.
+fn commit_cow_file(
+    state: &mut FsState,
+    allocator: &Arc<BlockAllocator>,
+    filename: &str,
+    new_node: Node,
+    new_blocks: &[u64],
+) -> (usize, usize) {
+    let new_hash = new_node.calculate_hash();
+    let previous_hash = state.branch_manager.get_active_file_hash(filename);
+
+    // 1. Insert new metadata node and bump sector reference counts for the new version
+    state.nodes.insert(new_hash, new_node);
+    for &block_idx in new_blocks {
+        let count = state.block_refs.get(&block_idx).copied().unwrap_or(0);
+        state.block_refs.insert(block_idx, count.saturating_add(1));
+    }
+
+    // 2. Redirect active branch pointer (and global fallback index) to the new hash
+    state
+        .branch_manager
+        .insert_active_file(filename.to_string(), new_hash);
+    state.index.insert(filename.to_string(), new_hash);
+
+    let mut freed_old_sectors = 0_usize;
+    let mut retained_shared_sectors = 0_usize;
+
+    // 3. If an older version was overwritten on this branch, decrement its sector refs
+    if let Some(old_hash) = previous_hash {
+        if old_hash != new_hash {
+            let old_blocks = match state.nodes.get(&old_hash) {
+                Some(Node::File { blocks, .. }) => blocks.clone(),
+                _ => Vec::new(),
+            };
+
+            for block_idx in old_blocks {
+                match state.block_refs.get(&block_idx).copied() {
+                    Some(count) if count > 1 => {
+                        state.block_refs.insert(block_idx, count - 1);
+                        retained_shared_sectors += 1;
+                    }
+                    Some(1) => {
+                        state.block_refs.remove(&block_idx);
+                        allocator.free(block_idx);
+                        freed_old_sectors += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Prune the superseded Node if no other branch still references it
+            if !state.branch_manager.is_hash_referenced(&old_hash) {
+                state.nodes.remove(&old_hash);
+            }
+        }
+    }
+
+    (freed_old_sectors, retained_shared_sectors)
 }
 
 // -----------------------------------------------------------------------------
@@ -63,10 +117,6 @@ pub async fn handle_write(
     concurrency: &AdaptiveConcurrencyManager,
     parts: &[&str],
 ) {
-    // Syntax:
-    // write <type> <filename> <content>
-    // write <filename> <content>
-
     let (data_type, name_idx) = match parts.get(1).copied() {
         Some(candidate) if KNOWN_TYPES.contains(&candidate) => (candidate, 2),
         _ => ("raw", 1),
@@ -105,24 +155,15 @@ pub async fn handle_write(
     print_status(Status::System, "ULTRAFS / STORAGE");
     print_tree(false, &format!("Analyzing payload entropy: {:.2}", entropy));
 
-    if entropy >= 3.0 {
-        print_tree(true, "High variance detected; storing payload losslessly");
-    } else {
-        print_tree(
-            true,
-            "Low variance detected; storing losslessly (semantic encoding unavailable)",
-        );
-    }
-
-    // This requires AdaptiveConcurrencyManager to expose acquire_cpu().
     let cpu_permit = concurrency.acquire_cpu().await;
-    let task_allocator = Arc::clone(allocator);
+
+    let Some(block_index_target) = allocator.allocate() else {
+        drop(cpu_permit);
+        print_status(Status::Error, "Physical sector allocation failed.");
+        return;
+    };
 
     let worker = task::spawn_blocking(move || {
-        let target_block_index = task_allocator
-            .allocate()
-            .expect("Physical sector allocation failed");
-
         let mut target_block = AlignedBlock::new();
         let codebook_block = AlignedBlock::new();
 
@@ -130,7 +171,6 @@ pub async fn handle_write(
 
         let start = Instant::now();
 
-        // Both blocks contain BLOCK_SIZE bytes.
         let distance = unsafe {
             compute_l1_norm_avx256(
                 target_block.as_slice().as_ptr(),
@@ -139,14 +179,14 @@ pub async fn handle_write(
             )
         };
 
-        (target_block_index, distance, start.elapsed(), target_block)
+        (block_index_target, distance, start.elapsed(), target_block)
     });
 
     let (block_index, _distance, elapsed, block) = match worker.await {
         Ok(result) => result,
         Err(error) => {
             drop(cpu_permit);
-
+            allocator.free(block_index_target);
             print_status(Status::Error, &format!("CPU worker failed: {}", error));
             return;
         }
@@ -162,7 +202,6 @@ pub async fn handle_write(
         .await
     {
         allocator.free(block_index);
-
         print_status(
             Status::Error,
             &format!("Could not queue block write: {}", error),
@@ -179,14 +218,12 @@ pub async fn handle_write(
         model_hash: [0_u8; 32],
         attributes: default_attributes(entropy),
     };
-
     let file_hash = file_node.calculate_hash();
 
-    state.nodes.insert(file_hash, file_node);
-    state.index.insert(filename.clone(), file_hash);
+    let (freed_old, retained_shared) =
+        commit_cow_file(state, allocator, &filename, file_node, &[block_index]);
 
     inject_into_context(state, file_hash);
-    increment_block_ref(state, block_index);
     state.auto_checkpoint();
 
     let type_label = match data_type {
@@ -198,13 +235,23 @@ pub async fn handle_write(
 
     print_tree(false, &format!("Allocated sector: {}", block_index));
     print_tree(
+        false,
+        &format!(
+            "CoW accounting: {} old sectors freed, {} shared sectors retained",
+            freed_old, retained_shared
+        ),
+    );
+    print_tree(
         true,
         &format!("Stored {} bytes in {:?}", logical_size, elapsed),
     );
 
     print_status(
         Status::Success,
-        &format!("[{}] Stored '{}'", type_label, filename),
+        &format!(
+            "[{}] Stored '{}' on branch '{}'",
+            type_label, filename, state.branch_manager.active_branch
+        ),
     );
 }
 
@@ -239,8 +286,8 @@ pub async fn handle_ingest(
         Ok(dag_nodes) => {
             let total_chunks = dag_nodes.len();
             let mut block_indices = Vec::with_capacity(total_chunks);
+            let mut newly_allocated = Vec::new();
 
-            // Initialize progress bar for chunk processing
             let pb = ProgressBar::new(total_chunks as u64);
             pb.set_style(
                 ProgressStyle::default_bar()
@@ -250,13 +297,18 @@ pub async fn handle_ingest(
             );
 
             for (idx, node) in dag_nodes.iter().enumerate() {
-                let block_index =
-                    if let Some(existing) = engine.disk_registry.get(&node.hash).copied() {
-                        existing
-                    } else {
+                // Content-addressed deduplication: reuse existing sector if still tracked in block_refs
+                let block_index = match engine.disk_registry.get(&node.hash).copied() {
+                    Some(existing_block) if state.block_refs.contains_key(&existing_block) => {
+                        existing_block
+                    }
+                    _ => {
                         let new_index = match allocator.allocate() {
                             Some(index) => index,
                             None => {
+                                for blk in newly_allocated {
+                                    allocator.free(blk);
+                                }
                                 pb.finish_with_message("Allocation failed");
                                 print_status(Status::Error, "Physical sector allocation failed.");
                                 return;
@@ -269,6 +321,9 @@ pub async fn handle_ingest(
                             Ok(Some(data)) => data,
                             Ok(None) => {
                                 allocator.free(new_index);
+                                for blk in newly_allocated {
+                                    allocator.free(blk);
+                                }
                                 pb.finish_with_message("Cache miss");
                                 print_status(
                                     Status::Error,
@@ -278,6 +333,9 @@ pub async fn handle_ingest(
                             }
                             Err(error) => {
                                 allocator.free(new_index);
+                                for blk in newly_allocated {
+                                    allocator.free(blk);
+                                }
                                 pb.finish_with_message("Cache error");
                                 print_status(
                                     Status::Error,
@@ -289,6 +347,9 @@ pub async fn handle_ingest(
 
                         if cached_data.len() > BLOCK_SIZE {
                             allocator.free(new_index);
+                            for blk in newly_allocated {
+                                allocator.free(blk);
+                            }
                             pb.finish_with_message("Block size exceeded");
                             print_status(
                                 Status::Error,
@@ -307,6 +368,9 @@ pub async fn handle_ingest(
                             .await
                         {
                             allocator.free(new_index);
+                            for blk in newly_allocated {
+                                allocator.free(blk);
+                            }
                             pb.finish_with_message("Queue write failed");
                             print_status(
                                 Status::Error,
@@ -316,29 +380,26 @@ pub async fn handle_ingest(
                         }
 
                         engine.disk_registry.insert(node.hash, new_index);
+                        newly_allocated.push(new_index);
                         new_index
-                    };
+                    }
+                };
 
                 block_indices.push(block_index);
-                pb.inc(1); // Advance progress bar per chunk
+                pb.inc(1);
             }
 
             pb.finish_with_message("Chunks processed");
 
             let content_hash = hash_payload(bytes);
             let entropy = calculate_entropy(bytes);
-
-            for &block_index in &block_indices {
-                increment_block_ref(state, block_index);
-            }
-
             let chunk_count = block_indices.len();
 
             let file_node = Node::File {
                 name: filename.clone(),
                 size: size as u64,
                 hash: content_hash,
-                blocks: block_indices,
+                blocks: block_indices.clone(),
                 latent_seed: Vec::new(),
                 model_hash: [0_u8; 32],
                 attributes: default_attributes(entropy),
@@ -346,17 +407,25 @@ pub async fn handle_ingest(
 
             let file_hash = file_node.calculate_hash();
 
-            state.nodes.insert(file_hash, file_node);
-            state.index.insert(filename.clone(), file_hash);
+            let (freed_old, retained_shared) =
+                commit_cow_file(state, allocator, &filename, file_node, &block_indices);
 
             inject_into_context(state, file_hash);
             state.auto_checkpoint();
 
+            print_tree(
+                true,
+                &format!(
+                    "CoW accounting: {} old sectors freed, {} shared sectors retained",
+                    freed_old, retained_shared
+                ),
+            );
+
             print_status(
                 Status::Success,
                 &format!(
-                    "Ingestion complete: '{}' ({} chunks)",
-                    filename, chunk_count
+                    "Ingestion complete: '{}' ({} chunks) on branch '{}'",
+                    filename, chunk_count, state.branch_manager.active_branch
                 ),
             );
         }
@@ -366,8 +435,9 @@ pub async fn handle_ingest(
         }
     }
 }
+
 // -----------------------------------------------------------------------------
-// READ
+// READ (Branch-Aware)
 // -----------------------------------------------------------------------------
 
 pub fn handle_read(state: &FsState, engine: &mut UltraFSEngine, parts: &[&str]) {
@@ -378,8 +448,20 @@ pub fn handle_read(state: &FsState, engine: &mut UltraFSEngine, parts: &[&str]) 
         return;
     }
 
-    let Some(hash) = state.index.get(filename) else {
-        print_status(Status::Error, &format!("File '{}' not found", filename));
+    // Resolve file hash from the currently active branch, falling back to global index
+    let hash = state
+        .branch_manager
+        .get_active_file_hash(filename)
+        .or_else(|| state.index.get(filename).copied());
+
+    let Some(hash) = hash else {
+        print_status(
+            Status::Error,
+            &format!(
+                "File '{}' not found on branch '{}'",
+                filename, state.branch_manager.active_branch
+            ),
+        );
         return;
     };
 
@@ -390,7 +472,7 @@ pub fn handle_read(state: &FsState, engine: &mut UltraFSEngine, parts: &[&str]) 
         latent_seed,
         model_hash,
         ..
-    }) = state.nodes.get(hash)
+    }) = state.nodes.get(&hash)
     else {
         print_status(
             Status::Error,
@@ -480,7 +562,13 @@ pub fn handle_read(state: &FsState, engine: &mut UltraFSEngine, parts: &[&str]) 
     match String::from_utf8(payload) {
         Ok(text) => {
             println!("{}", text);
-            print_status(Status::Success, "Read completed");
+            print_status(
+                Status::Success,
+                &format!(
+                    "Read completed (branch '{}')",
+                    state.branch_manager.active_branch
+                ),
+            );
         }
 
         Err(_) => {
@@ -493,7 +581,7 @@ pub fn handle_read(state: &FsState, engine: &mut UltraFSEngine, parts: &[&str]) 
 }
 
 // -----------------------------------------------------------------------------
-// REMOVE
+// REMOVE (Branch-Aware)
 // -----------------------------------------------------------------------------
 
 pub fn handle_remove(state: &mut FsState, allocator: &Arc<BlockAllocator>, parts: &[&str]) {
@@ -504,12 +592,20 @@ pub fn handle_remove(state: &mut FsState, allocator: &Arc<BlockAllocator>, parts
         return;
     }
 
-    let Some(&hash) = state.index.get(filename) else {
-        print_status(Status::Error, &format!("File '{}' not found", filename));
+    let active_branch_name = state.branch_manager.active_branch.clone();
+
+    let Some(hash) = state.branch_manager.get_active_file_hash(filename) else {
+        print_status(
+            Status::Error,
+            &format!(
+                "File '{}' not found on branch '{}'",
+                filename, active_branch_name
+            ),
+        );
         return;
     };
 
-    // Validate the node before changing the index or node map.
+    // Validate the node before mutating branch or node state.
     let blocks = match state.nodes.get(&hash) {
         Some(Node::File { blocks, .. }) => blocks.clone(),
 
@@ -519,13 +615,22 @@ pub fn handle_remove(state: &mut FsState, allocator: &Arc<BlockAllocator>, parts
         }
 
         None => {
-            print_status(Status::Error, "Filesystem index references a missing node.");
+            print_status(Status::Error, "Branch index references a missing node.");
             return;
         }
     };
 
-    state.index.remove(filename);
-    state.nodes.remove(&hash);
+    // Unlink the file from the active branch only.
+    state.branch_manager.remove_active_file(filename);
+
+    // Only drop from global index/nodes if no other branch still points to this hash.
+    let still_referenced_elsewhere = state.branch_manager.is_hash_referenced(&hash);
+    if !still_referenced_elsewhere {
+        if state.index.get(filename) == Some(&hash) {
+            state.index.remove(filename);
+        }
+        state.nodes.remove(&hash);
+    }
 
     let mut freed_sectors = 0_usize;
     let mut retained_sectors = 0_usize;
@@ -545,7 +650,6 @@ pub fn handle_remove(state: &mut FsState, allocator: &Arc<BlockAllocator>, parts
             }
 
             Some(_) | None => {
-                // Do not free a sector with inconsistent reference metadata.
                 inconsistent_sectors += 1;
             }
         }
@@ -555,7 +659,10 @@ pub fn handle_remove(state: &mut FsState, allocator: &Arc<BlockAllocator>, parts
 
     print_status(
         Status::System,
-        &format!("ULTRAFS / STORAGE — removed '{}'", filename),
+        &format!(
+            "ULTRAFS / STORAGE — removed '{}' from branch '{}'",
+            filename, active_branch_name
+        ),
     );
 
     print_tree(false, &format!("Freed {} physical sectors", freed_sectors));
@@ -574,7 +681,7 @@ pub fn handle_remove(state: &mut FsState, allocator: &Arc<BlockAllocator>, parts
         );
     }
 
-    print_status(Status::Success, "Node removed and state checkpointed.");
+    print_status(Status::Success, "Node unlinked and state checkpointed.");
 }
 
 // -----------------------------------------------------------------------------
@@ -599,13 +706,16 @@ pub async fn handle_exit(
         );
     }
 
-    print_status(Status::System, "Persisting UltraFS state...");
+    print_status(
+        Status::System,
+        "Persisting UltraFS state and branch manager...",
+    );
 
+    // Serializes the entire FsState including branch_manager (branches & active branch)
     let encoder = bincode::DefaultOptions::new().with_limit(MAX_SERIALIZED_STATE_SIZE);
 
     let encoded = match encoder.serialize(state) {
         Ok(data) => data,
-
         Err(error) => {
             print_status(
                 Status::Error,
@@ -615,23 +725,9 @@ pub async fn handle_exit(
         }
     };
 
-    if encoded.len() > u32::MAX as usize {
-        print_status(
-            Status::Error,
-            "Serialized state exceeds the superblock format's size limit.",
-        );
-        return false;
-    }
-
     let total_bytes = encoded.len();
     let blocks_needed = total_bytes.div_ceil(BLOCK_SIZE);
 
-    if blocks_needed > u32::MAX as usize {
-        print_status(Status::Error, "Too many blocks for the superblock format.");
-        return false;
-    }
-
-    // Queue every payload block before publishing the superblock.
     for (idx, chunk) in encoded.chunks(BLOCK_SIZE).enumerate() {
         let mut block = AlignedBlock::new();
         block.as_mut_slice()[..chunk.len()].copy_from_slice(chunk);
@@ -651,19 +747,12 @@ pub async fn handle_exit(
         }
     }
 
-    // Superblock layout:
-    // [0..4]   magic
-    // [4..8]   serialized payload length
-    // [8..12]  number of payload blocks
     let mut superblock = AlignedBlock::new();
-
     superblock.as_mut_slice()[0..4].copy_from_slice(b"UFS!");
 
     let payload_len = total_bytes as u32;
     let block_count = blocks_needed as u32;
-
     superblock.as_mut_slice()[4..8].copy_from_slice(&payload_len.to_le_bytes());
-
     superblock.as_mut_slice()[8..12].copy_from_slice(&block_count.to_le_bytes());
 
     if let Err(error) = tx
@@ -683,7 +772,7 @@ pub async fn handle_exit(
     print_tree(
         true,
         &format!(
-            "Queued {} serialized bytes across {} blocks",
+            "Queued {} serialized bytes across {} blocks (including branch metadata)",
             total_bytes, blocks_needed
         ),
     );

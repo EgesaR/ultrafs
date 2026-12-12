@@ -39,3 +39,5 @@ candle-core = "0.3"
 candle-nn = "0.3"
 pyo3 = { version = "0.28", features = ["extension-module"] }
 indicatif = "0.17"
+tokio-uring = "0.4"
+chacha20poly1305 = "0.10"

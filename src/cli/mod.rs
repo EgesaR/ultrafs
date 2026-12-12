@@ -1,4 +1,5 @@
 pub mod cmd_ai;
+pub mod cmd_branch;
 pub mod cmd_hw;
 pub mod cmd_io;
 pub mod cmd_node;
@@ -63,6 +64,29 @@ pub async fn execute_command(
 
         "graph" => cmd_node::handle_graph(state),
 
+        // Merkle DAG Branching & Version Control
+        "branch" if parts.get(1).copied() == Some("-d") => {
+            let target = parts.get(2).copied().unwrap_or("");
+            cmd_branch::handle_delete_branch(state, allocator, target);
+        }
+
+        "branch" => {
+            cmd_branch::handle_branch(state, &parts);
+        }
+
+        "switch" => {
+            cmd_branch::handle_switch(state, &parts);
+        }
+
+        "merge" => {
+            cmd_branch::handle_merge(state, allocator, &parts);
+        }
+
+        "delete-branch" => {
+            let target = parts.get(1).copied().unwrap_or("");
+            cmd_branch::handle_delete_branch(state, allocator, target);
+        }
+
         // File I/O.
         "write" => {
             cmd_io::handle_write(state, tx, allocator, concurrency, &parts).await;
@@ -105,13 +129,8 @@ pub async fn execute_command(
         }
 
         "sembench" | "search-bench" => {
-            cmd_ai::handle_ai_bench(
-                state,
-                engine.latent_engine(),
-                engine.quark_store(),
-                &parts,
-            )
-            .await;
+            cmd_ai::handle_ai_bench(state, engine.latent_engine(), engine.quark_store(), &parts)
+                .await;
         }
 
         // Advanced system inspection
@@ -129,6 +148,10 @@ pub async fn execute_command(
 
         "chmod" => {
             cmd_node::handle_chmod(state, &parts);
+        }
+
+        "gc" | "vacuum" => {
+            cmd_sys::handle_gc(state, allocator);
         }
 
         // Exit is handled here; false causes the REPL to stop.

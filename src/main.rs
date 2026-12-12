@@ -6,15 +6,16 @@ use rustyline::{Config, Editor, ExternalPrinter};
 use std::io::{self, Write};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use ultrafs::{IoCommand, cli, core, graph, hardware};
-
-use crate::cli::execute_command;
-use crate::cli::ui::{Status, print_status};
-use crate::core::completion::CommandCompleter;
-use crate::core::runtime::UltraFsDaemon;
-use crate::graph::state::FsState;
-use crate::hardware::allocator::BlockAllocator;
-use crate::hardware::storage::{AlignedBlock, BLOCK_SIZE, UltraStorage};
+use ultrafs::cli::execute_command;
+use ultrafs::cli::ui::{Status, print_status};
+use ultrafs::core::completion::CommandCompleter;
+use ultrafs::core::engine::UltraFSEngine;
+use ultrafs::core::runtime::UltraFsDaemon;
+use ultrafs::core::worker::spawn_background_gc_worker;
+use ultrafs::graph::state::FsState;
+use ultrafs::hardware::allocator::BlockAllocator;
+use ultrafs::hardware::storage::{AlignedBlock, BLOCK_SIZE, UltraStorage};
+use ultrafs::{IoCommand, cli};
 
 /// Load persisted filesystem metadata from the storage image.
 fn load_state(storage: &mut UltraStorage) -> FsState {
@@ -49,10 +50,8 @@ fn load_state(storage: &mut UltraStorage) -> FsState {
     };
 
     let payload_len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
-
     let block_count = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
 
-    // Must match the limit used by cmd_io::handle_exit().
     const MAX_SAFE_PAYLOAD: usize = 10 * 1024 * 1024;
     let max_safe_blocks = MAX_SAFE_PAYLOAD.div_ceil(BLOCK_SIZE);
 
@@ -104,7 +103,6 @@ fn load_state(storage: &mut UltraStorage) -> FsState {
 
     let mut payload = Vec::with_capacity(available_bytes);
 
-    // Block 0 is reserved for the superblock. Data begins at block 1.
     for index in 1..=block_count {
         let mut block = AlignedBlock::new();
 
@@ -157,7 +155,6 @@ fn load_state(storage: &mut UltraStorage) -> FsState {
 }
 
 fn main() {
-    // Use the runtime and ACM created by the daemon.
     let daemon = UltraFsDaemon::boot();
 
     daemon.runtime.block_on(async {
@@ -166,38 +163,28 @@ fn main() {
             "UltraFS Initializing (Tokio Runtime + ACM Active)",
         );
 
-        // Open persistent storage before launching the actor.
         let target_drive = "virtual_flash.img";
-
         let mut storage = UltraStorage::open(target_drive).expect("Failed to open UltraFS storage");
 
-        let mut state = load_state(&mut storage);
+        // Wrap restored state in Arc<Mutex<FsState>>
+        let state = Arc::new(tokio::sync::Mutex::new(load_state(&mut storage)));
 
-        // Initialize physical-sector allocation.
         let allocator = Arc::new(BlockAllocator::new(2_097_152));
-
-        // A single channel is shared by the engine and command handlers.
         let (tx, rx) = mpsc::channel::<IoCommand>(1024);
 
-        // Use the existing engine constructor and shared allocator.
-        let mut engine = crate::core::engine::UltraFSEngine::new(
-            16 * 1024 * 1024,
-            Arc::clone(&allocator),
-            tx.clone(),
-        );
+        let mut engine = UltraFSEngine::new(16 * 1024 * 1024, Arc::clone(&allocator), tx.clone());
 
         print_status(Status::System, "Adaptive Concurrency Manager connected.");
 
-        // Configure the interactive shell and persistent history.
         let config = Config::builder().auto_add_history(true).build();
-
         let mut rl: Editor<CommandCompleter, DefaultHistory> =
             Editor::with_config(config).expect("Failed to initialize Rustyline");
 
-        // Create external printer optionally; falls back gracefully if piped/non-TTY (ENOTTY)
         let external_printer = rl.create_external_printer().ok();
+        let gc_printer = rl.create_external_printer().ok();
 
-        // The actor owns UltraStorage and processes commands sequentially.
+        spawn_background_gc_worker(Arc::clone(&state), Arc::clone(&allocator), gc_printer, 60);
+
         let io_task = tokio::spawn(async move {
             let mut storage = storage;
             let mut rx = rx;
@@ -208,8 +195,6 @@ fn main() {
                     IoCommand::WriteBlock { index, block } => {
                         match storage.write_block(index, &block) {
                             Ok(()) => {
-                                // Optional: skip noisy block-level logs for high-index state dumps (> 0)
-                                // or ensure immediate flush so they don't mash together.
                                 let msg = format!("[IO-ACTOR] Wrote storage block {}.\n", index)
                                     .green()
                                     .to_string();
@@ -217,7 +202,7 @@ fn main() {
                                     let _ = printer.print(msg);
                                 } else {
                                     print!("{}", msg);
-                                    let _ = io::stdout().flush(); // Forces immediate flush even when piped
+                                    let _ = io::stdout().flush();
                                 }
                             }
 
@@ -298,16 +283,26 @@ fn main() {
             "=======================================================".bright_blue()
         );
 
-        // True when execute_command() already handled the exit command.
         let mut exit_command_handled = false;
 
         loop {
-            let prompt = format!("ufs [{}]> ", state.active_context)
-                .cyan()
-                .bold()
-                .to_string();
+            let prompt = {
+                let guard = state.lock().await;
+                format!("ufs [{}]> ", guard.active_context)
+                    .cyan()
+                    .bold()
+                    .to_string()
+            };
 
-            match rl.readline(&prompt) {
+            let (rl_returned, read_result) = tokio::task::spawn_blocking(move || {
+                let res = rl.readline(&prompt);
+                (rl, res)
+            })
+            .await
+            .expect("REPL blocking task panicked");
+            rl = rl_returned;
+
+            match read_result {
                 Ok(line) => {
                     if line.trim().is_empty() {
                         continue;
@@ -315,16 +310,18 @@ fn main() {
 
                     let command = line.split_whitespace().next().unwrap_or("");
 
-                    // All commands go through the central dispatcher.
-                    let should_continue = execute_command(
-                        &line,
-                        &mut state,
-                        &tx,
-                        &allocator,
-                        &mut engine,
-                        &daemon.acm,
-                    )
-                    .await;
+                    let should_continue = {
+                        let mut guard = state.lock().await;
+                        execute_command(
+                            &line,
+                            &mut guard,
+                            &tx,
+                            &allocator,
+                            &mut engine,
+                            &daemon.acm,
+                        )
+                        .await
+                    };
 
                     if !should_continue {
                         exit_command_handled = command == "exit";
@@ -356,13 +353,11 @@ fn main() {
             );
         }
 
-        // The "exit" command already invoked handle_exit() via execute_command.
-        // EOF and Ctrl+C still need to trigger persistence.
         if !exit_command_handled {
-            let _ = cli::cmd_io::handle_exit(&state, &engine, &tx).await;
+            let guard = state.lock().await;
+            let _ = cli::cmd_io::handle_exit(&guard, &engine, &tx).await;
         }
 
-        // Queue shutdown after persistence writes on the same sender.
         if tx.send(IoCommand::SyncCache).await.is_err() {
             print_status(
                 Status::Error,
